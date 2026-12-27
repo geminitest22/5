@@ -2,57 +2,33 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Deep Cosmic Liquid Glass Backdrop Palette
-val GlassVoidTop = Color(0xFF040914)
-val GlassVoidMid = Color(0xFF071224)
-val GlassVoidBottom = Color(0xFF040812)
+// Matte Carbon Palette — crisp, flat, architectural, zero Liquid Glass
+val CarbonCanvas = Color(0xFF0E1116)
+val CarbonSurface = Color(0xFF161B22)
+val CarbonSurfaceElevated = Color(0xFF1E242E)
+val CarbonSurfaceHighest = Color(0xFF252C38)
+val CarbonBorder = Color(0xFF28303C)
+val CarbonBorderStrong = Color(0xFF3A4556)
 
-val GlassAuroraCyan = Color(0xFF00D8FF)
-val GlassAuroraEmerald = Color(0xFF10E89A)
-val GlassAuroraViolet = Color(0xFF7B61FF)
-val GlassAuroraCoral = Color(0xFFFF5A5F)
+// Semantic Collector Accents (matched directly to real Space Aces crates)
+val SignalEmerald = Color(0xFF22C55E)
+val SignalEmeraldContainer = Color(0xFF122C1D)
 
-// Frosted Glass Surface Layers
-val GlassFillTop = Color(0x2BFFFFFF)       // ~17% white refraction top
-val GlassFillBottom = Color(0x10B8D7FF)    // ~6% cool tint bottom
-val GlassFillStrongTop = Color(0x36FFFFFF) // Elevated frosted sheet / bar
-val GlassFillStrongBottom = Color(0x168BC2FF)
-val GlassModalBackdrop = Color(0xDF071122)
+val BonusCyan = Color(0xFF0EA5E9)
+val BonusCyanContainer = Color(0xFF0E2538)
 
-// Specular Rim Highlights
-val GlassBorderBright = Color(0x6EFFFFFF)
-val GlassBorderSoft = Color(0x22FFFFFF)
-val GlassBorderCyan = Color(0x7056F0FF)
-val GlassBorderSubtle = Color(0x1AFFFFFF)
-val GlassInnerSheen = Color(0x3DFFFFFF)
+val GiftCrimson = Color(0xFFE11D48)
+val GiftCrimsonContainer = Color(0xFF36121E)
 
-// Legacy semantic orbital tokens tuned for Liquid Glass cohesion
-val OrbitalVoid = GlassVoidTop
-val OrbitalSurface = Color(0xB80B1628)
-val OrbitalSurfaceElevated = Color(0xC2101F36)
-val OrbitalSurfaceHigh = Color(0xCC172A47)
-val OrbitalOutline = Color(0x389AD9FF)
-val OrbitalOutlineSubtle = Color(0x1EFFFFFF)
+val PatrolAmber = Color(0xFFF59E0B)
+val PatrolAmberContainer = Color(0xFF33240C)
 
-// High-Contrast Luminous Accents
-val CyanPulse = Color(0xFF3CEBFF)
-val CyanPulseDim = Color(0x4500A8C8)
-val CyanOnContainer = Color(0xFFB8F7FF)
-
-val SignalEmerald = Color(0xFF2BF29B)
-val SignalEmeraldDim = Color(0x40059669)
-
-val TelemetryAmber = Color(0xFFFFC847)
-val TelemetryAmberDim = Color(0x489A6700)
-
-val AlertCoral = Color(0xFFFF646C)
-val AlertCoralDim = Color(0x4A9E1C28)
-
-val SphereWhiteTint = Color(0xFFF3F8FF)
-val SphereGrayTint = Color(0xFFB8C9E0)
+val DangerRed = Color(0xFFEF4444)
+val DangerRedContainer = Color(0xFF351417)
 
 // Crisp Typography Inks
-val TextPrimary = Color(0xFFF1F7FF)
-val TextSecondary = Color(0xFFB0C4DE)
-val TextMuted = Color(0xFF7B93B2)
-val TextOnAccent = Color(0xFF03141E)
+val InkPrimary = Color(0xFFF4F6F9)
+val InkSecondary = Color(0xFF9CA6B8)
+val InkMuted = Color(0xFF687385)
+val InkOnSignal = Color(0xFF06160C)
+val InkOnColor = Color(0xFFFFFFFF)

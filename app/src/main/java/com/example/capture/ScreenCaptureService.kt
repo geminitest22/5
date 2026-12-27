@@ -29,60 +29,49 @@ import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SpaceAcesApp
-import com.example.ai.AiStateBus
-import com.example.ai.RadiationGlowDetector
-import com.example.ai.TacticalAiEngine
+import com.example.bot.BonusBoxHit
 import com.example.bot.BotActionKind
-import com.example.core.CaptureStatus
 import com.example.bot.BotState
 import com.example.bot.BotStateBus
-import com.example.bot.BotStateMachine
-import com.example.bot.BotTickDecision
+import com.example.bot.BoxCollectorBus
+import com.example.bot.LearnedBoxRegistry
+import com.example.collector.CollectorDecision
+import com.example.collector.CollectorPhase
+import com.example.collector.CrateStabilityTracker
+import com.example.collector.StrictBoxDetector
+import com.example.collector.StrictCollectorStateMachine
+import com.example.core.CaptureStatus
 import com.example.core.FrameAnalysisSnapshot
-import com.example.core.GameObjectClass
 import com.example.core.TargetGameProfile
-import com.example.core.TargetLock
+import com.example.core.VisionEngineType
 import com.example.interaction.GameInteractionService
 import com.example.interaction.InteractionStateBus
 import com.example.interaction.InteractionStatus
-import com.example.ocr.MlKitNpcOcrProcessor
-import com.example.ocr.NpcOcrSnapshot
-import com.example.ocr.TargetingMode
 import com.example.overlay.FloatingBotOverlayService
-import com.example.tracking.MultiClassTracker
-import com.example.tracking.TargetSelector
 import com.example.vision.AndroidFrameAdapter
-import com.example.vision.BonusBoxDetector
-import com.example.vision.OpenCvSceneAnalyzer
-import com.example.vision.PlayerHpBarReader
-import com.example.vision.PortalDetector
-import com.example.vision.RedBarEnemyDetector
-import com.example.vision.SceneAnalyzer
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Foreground Service managing explicit-consent Android MediaProjection screen capture,
- * real-time multi-class OpenCV detection, sharp ML Kit OCR NPC recognition, visual
- * red-bar enemy detection, and the DarkBot / Vertex Tool decision state-machine loop.
+ * Streamlined Foreground Service dedicated solely to capturing Space Aces frames via
+ * MediaProjection, detecting Bonus Kutusu & Hediye Kutusu crates using strict HSV + shape +
+ * multi-frame stability verification (zero map/location/OCR logic), locking onto ONE crate
+ * at a time, steering with the left virtual joystick, and pressing the calibrated TOPLA button.
  */
 class ScreenCaptureService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private lateinit var analyzer: SceneAnalyzer
-    private val npcOcrProcessor = MlKitNpcOcrProcessor()
-    private val tracker = MultiClassTracker()
-    private val botStateMachine = BotStateMachine()
-    private val tacticalAiEngine = TacticalAiEngine()
-    private var botLoopJob: Job? = null
+    private val stabilityTracker = CrateStabilityTracker()
+    private val strictStateMachine = StrictCollectorStateMachine()
+    private var collectorLoopJob: Job? = null
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -99,7 +88,9 @@ class ScreenCaptureService : Service() {
     private val isProcessingFrame = AtomicBoolean(false)
     @Volatile private var lastAnalyzedElapsedMs = 0L
     @Volatile private var lastNotificationUpdateMs = 0L
-    @Volatile private var lastObservedMapName: String? = null
+    @Volatile private var latestVerifiedCrates: List<BonusBoxHit> = emptyList()
+    @Volatile private var latestVerifiedAtMs: Long = 0L
+    @Volatile private var lastSeenResetSignal: Long = 0L
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -122,14 +113,11 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureNotificationChannel(this)
-        val learner = (application as SpaceAcesApp).prototypeLearner
-        analyzer = OpenCvSceneAnalyzer(learner)
-        CaptureStateBus.updateEngineType(analyzer.engineType)
-        CaptureStateBus.updateLearningCounts(learner.positiveCount(), learner.suppressionCount())
+        CaptureStateBus.updateEngineType(VisionEngineType.KOTLIN_FALLBACK)
         serviceScope.launch(Dispatchers.IO) {
-            if (com.example.bot.LearnedBoxRegistry.getAll().isEmpty()) {
+            if (LearnedBoxRegistry.getAll().isEmpty()) {
                 val persisted = (application as SpaceAcesApp).settingsRepository.settingsFlow.first()
-                com.example.bot.LearnedBoxRegistry.setAll(persisted.learnedBoxes)
+                LearnedBoxRegistry.setAll(persisted.learnedBoxes)
             }
         }
     }
@@ -145,18 +133,16 @@ class ScreenCaptureService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
 
-                // Android 14+ requires startForeground() with mediaProjection type BEFORE getMediaProjection()
                 startForegroundCompat(buildNotification(paused = false))
 
                 if (resultCode != Activity.RESULT_OK || projectionData == null) {
                     CaptureStateBus.updateStatus(
                         CaptureStatus.ERROR,
-                        error = "Screen capture permission was not granted."
+                        error = "Ekran yakalama izni verilmedi."
                     )
                     stopCaptureAndSelf()
                     return START_NOT_STICKY
                 }
-
                 startCapture(resultCode, projectionData)
             }
 
@@ -167,6 +153,7 @@ class ScreenCaptureService : Service() {
                     if (InteractionStateBus.telemetry.value.status == InteractionStatus.ARMED) {
                         InteractionStateBus.pause()
                     }
+                    BotStateBus.updateState(BotState.PAUSED, "Duraklatıldı")
                     updateNotification(paused = true, force = true)
                 }
             }
@@ -193,17 +180,13 @@ class ScreenCaptureService : Service() {
                 updateNotification(paused = isPaused.get(), force = true)
             }
 
-            ACTION_STOP -> {
-                stopCaptureAndSelf()
-            }
+            ACTION_STOP -> stopCaptureAndSelf()
         }
         return START_NOT_STICKY
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
         releaseProjectionResources()
-        tracker.reset()
-        analyzer.resetTemporalState()
         isPaused.set(false)
 
         try {
@@ -212,18 +195,17 @@ class ScreenCaptureService : Service() {
             if (projection == null) {
                 CaptureStateBus.updateStatus(
                     CaptureStatus.ERROR,
-                    error = "Unable to acquire MediaProjection session."
+                    error = "Ekran yakalama oturumu başlatılamadı."
                 )
                 stopCaptureAndSelf()
                 return
             }
 
-            val thread = HandlerThread("SpaceAcesCaptureThread").apply { start() }
+            val thread = HandlerThread("SpaceAcesBoxCapture").apply { start() }
             val handler = Handler(thread.looper)
             captureThread = thread
             captureHandler = handler
 
-            // Register callback before creating VirtualDisplay (required on Android 14+)
             projection.registerCallback(projectionCallback, handler)
             mediaProjection = projection
 
@@ -240,10 +222,7 @@ class ScreenCaptureService : Service() {
                 2,
             )
             imageReader = reader
-
-            reader.setOnImageAvailableListener({ imgReader ->
-                handleImageAvailable(imgReader)
-            }, handler)
+            reader.setOnImageAvailableListener(::handleImageAvailable, handler)
 
             virtualDisplay = projection.createVirtualDisplay(
                 VIRTUAL_DISPLAY_NAME,
@@ -256,19 +235,19 @@ class ScreenCaptureService : Service() {
                 handler,
             )
 
-            // Listen for portrait <-> landscape transitions (e.g., switching into Space Aces)
             displayManager = getSystemService(DisplayManager::class.java)?.also { dm ->
                 dm.registerDisplayListener(displayListener, handler)
             }
 
             CaptureStateBus.updateStatus(CaptureStatus.CAPTURING)
-            lastObservedMapName = null
-            botStateMachine.reset()
-            tacticalAiEngine.reset()
-            BotStateBus.updateLearnedPortalCount(com.example.bot.SpaceAcesMapNavigator.getLearnedRoutes().size)
-            startBotTickLoop()
+            stabilityTracker.reset()
+            strictStateMachine.reset()
+            latestVerifiedCrates = emptyList()
+            latestVerifiedAtMs = 0L
+            lastSeenResetSignal = BoxCollectorBus.resetSignal.value
+            BoxCollectorBus.setLockState(CollectorPhase.IDLE_SEARCHING, null)
+            startCollectorLoop()
 
-            // Seamlessly arm AccessibilityService if connected and not emergency-stopped
             val (sw, sh) = GameInteractionService.resolveScreenSizePx(this)
             InteractionStateBus.refreshConnectionStatus(this, sw, sh)
             val iTelemetry = InteractionStateBus.telemetry.value
@@ -279,7 +258,6 @@ class ScreenCaptureService : Service() {
                 InteractionStateBus.start()
             }
 
-            // Show floating DarkBot control bar directly over Space Aces if overlay permission granted
             if (FloatingBotOverlayService.canDrawOverlays(this)) {
                 FloatingBotOverlayService.start(this)
             }
@@ -291,13 +269,13 @@ class ScreenCaptureService : Service() {
         } catch (se: SecurityException) {
             CaptureStateBus.updateStatus(
                 CaptureStatus.ERROR,
-                error = "Screen capture permission denied by system: ${se.localizedMessage ?: "SecurityException"}"
+                error = "Ekran yakalama izni reddedildi."
             )
             stopCaptureAndSelf()
         } catch (e: Exception) {
             CaptureStateBus.updateStatus(
                 CaptureStatus.ERROR,
-                error = "Capture failed to start: ${e.localizedMessage ?: "Unknown error"}"
+                error = "Yakalama hatası: ${e.localizedMessage ?: "Bilinmeyen hata"}"
             )
             stopCaptureAndSelf()
         }
@@ -311,276 +289,66 @@ class ScreenCaptureService : Service() {
         } ?: return
 
         try {
-            if (isPaused.get() || isProcessingFrame.get()) {
-                return
-            }
+            if (isPaused.get() || isProcessingFrame.get()) return
 
             val config = CaptureStateBus.liveConfig.value
-            val minIntervalMs = (1000L / config.targetFps.coerceIn(1, 30))
+            val minIntervalMs = 1000L / config.targetFps.coerceIn(6, 20)
             val nowElapsed = SystemClock.elapsedRealtime()
-            if (nowElapsed - lastAnalyzedElapsedMs < minIntervalMs) {
-                return
-            }
+            if (nowElapsed - lastAnalyzedElapsedMs < minIntervalMs) return
             lastAnalyzedElapsedMs = nowElapsed
             isProcessingFrame.set(true)
 
-            val ocrCfg = CaptureStateBus.npcOcrConfig.value
-            val npcTargets = CaptureStateBus.npcTargets.value
-            val aiCfg = AiStateBus.config.value
-            val ocrIntervalOverride = if (aiCfg.aiEnabled && aiCfg.adaptiveTurboEnabled) {
-                AiStateBus.hardwareProfile.value.tier.recommendedOcrIntervalMs
-            } else {
-                null
-            }
-            val liveBot = BotStateBus.config.value
-            val shouldRunOcr = (ocrCfg.targetingMode == TargetingMode.NPC_OCR ||
-                liveBot.portalDetectionEnabled ||
-                liveBot.collectBoxesEnabled ||
-                liveBot.reconnectRecoveryEnabled ||
-                liveBot.questQuotaEnabled) &&
-                npcOcrProcessor.canAcceptFrame(
-                    targets = npcTargets,
-                    config = ocrCfg,
-                    autoRespawnEnabled = liveBot.autoRespawnEnabled,
-                    portalDetectionEnabled = liveBot.portalDetectionEnabled,
-                    collectBoxesEnabled = liveBot.collectBoxesEnabled,
-                    reconnectRecoveryEnabled = liveBot.reconnectRecoveryEnabled,
-                    questQuotaEnabled = liveBot.questQuotaEnabled,
-                    intervalOverrideMs = ocrIntervalOverride,
-                )
-
-            val (previewBitmap, ocrBitmap, pixelFrame) = AndroidFrameAdapter.fromRgbaImageWithOcr(
+            val boxCfg = BoxCollectorBus.enforceBoxOnly(BotStateBus.config.value)
+            val (previewBitmap, _, pixelFrame) = AndroidFrameAdapter.fromRgbaImageWithOcr(
                 image = image,
-                analysisWidth = config.analysisWidth,
+                analysisWidth = 360,
                 previewWidth = 540,
-                includeOcrBitmap = shouldRunOcr,
+                includeOcrBitmap = false,
             )
-
-            if (ocrBitmap != null) {
-                npcOcrProcessor.tryProcessFrame(
-                    sourceBitmap = ocrBitmap,
-                    sourceWidth = pixelFrame.sourceWidth,
-                    sourceHeight = pixelFrame.sourceHeight,
-                    targets = npcTargets,
-                    config = ocrCfg,
-                    ownsBitmap = true,
-                    botConfig = liveBot,
-                    intervalOverrideMs = ocrIntervalOverride,
-                ) { ocrSnapshot ->
-                    CaptureStateBus.publishNpcOcrSnapshot(ocrSnapshot)
-                    BotStateBus.ingestOcrEarnings(
-                        parsedRewards = ocrSnapshot.parsedRewards,
-                        killRewardTimestampMs = ocrSnapshot.killRewardTimestampMs,
-                        boxRewardTimestampMs = ocrSnapshot.boxRewardTimestampMs,
-                        nowMs = ocrSnapshot.timestampMs,
-                    )
-                    val observedMap = com.example.bot.SpaceAcesMapNavigator.normalizeMapCode(ocrSnapshot.currentMapName)
-                    if (observedMap != null) {
-                        val prevMap = lastObservedMapName
-                        if (prevMap != null && !prevMap.equals(observedMap, ignoreCase = true)) {
-                            val sample = botStateMachine.lastPortalApproachSample()
-                            if (sample != null && (ocrSnapshot.timestampMs - sample.third) <= 35_000L) {
-                                val updatedRoutes = com.example.bot.SpaceAcesMapNavigator.recordLearnedPortal(
-                                    fromMap = prevMap,
-                                    toMap = observedMap,
-                                    minimapU = sample.first,
-                                    minimapV = sample.second,
-                                    nowMs = ocrSnapshot.timestampMs,
-                                )
-                                if (updatedRoutes != null) {
-                                    BotStateBus.updateLearnedPortalCount(updatedRoutes.size)
-                                    BotStateBus.appendLog(
-                                        "PORTAL HAFIZA",
-                                        "$prevMap → $observedMap (${(sample.first * 100).toInt()}%, ${(sample.second * 100).toInt()}%)",
-                                        ocrSnapshot.timestampMs,
-                                    )
-                                    serviceScope.launch(Dispatchers.IO) {
-                                        (application as SpaceAcesApp).settingsRepository.saveLearnedPortals(updatedRoutes)
-                                    }
-                                }
-                            }
-                        }
-                        lastObservedMapName = observedMap
-                    }
-                    updateNotification(paused = isPaused.get(), force = false)
-                }
-            }
 
             serviceScope.launch {
                 try {
                     val startNs = System.nanoTime()
-                    val result = analyzer.analyze(
-                        pixels = pixelFrame.pixels,
-                        width = pixelFrame.width,
-                        height = pixelFrame.height,
-                        config = config,
-                        includeMaskPreview = config.showDetectionMask,
-                    )
-                    val visibleDetections = if (config.showUiElements) {
-                        result.detections
-                    } else {
-                        result.detections.filterNot { it.objectClass == GameObjectClass.UI_ELEMENT }
-                    }
-                    val tracked = tracker.update(
-                        detections = visibleDetections,
-                        maxMissedFrames = config.maxMissedFrames,
-                    )
-                    val mode = CaptureStateBus.liveMode.value
-                    val pinned = CaptureStateBus.manualPinnedTrackId.value
-                    val selection = TargetSelector.select(
-                        tracks = tracked,
-                        config = config,
-                        mode = mode,
-                        manualPinnedTrackId = pinned,
-                    )
-                    val processingMs = (System.nanoTime() - startNs) / 1_000_000f
-                    val maskBitmap = result.maskPixels?.let { mPx ->
-                        AndroidFrameAdapter.maskPixelsToBitmap(mPx, result.maskWidth, result.maskHeight)
-                    }
-
-                    val classCounts = result.detections.groupingBy { it.objectClass }.eachCount()
-
-                    val snapshot = FrameAnalysisSnapshot(
-                        timestampMs = System.currentTimeMillis(),
-                        aspectRatio = pixelFrame.aspectRatio,
-                        trackedObjects = selection.rankedTracks,
-                        lockedTarget = selection.lockedTarget,
-                        detectedShipAnchorX = selection.detectedShipAnchorX,
-                        detectedShipAnchorY = selection.detectedShipAnchorY,
-                        processingMs = processingMs,
-                        isFromPhoto = false,
-                        engineType = result.engineType,
-                    )
-
-                    val liveBotCfg = BotStateBus.config.value
-                    val liveAiCfg = AiStateBus.config.value
-                    val needRadVision = liveAiCfg.aiEnabled && liveAiCfg.radiationVisionEnabled
-                    val needPortalVision = liveBotCfg.portalDetectionEnabled
-                    val needBoxVision = liveBotCfg.collectBoxesEnabled
-                    var previewPixelsCache: IntArray? = null
-                    var previewW = 0
-                    var previewH = 0
-                    if ((liveBotCfg.useVisualEnemyFallback || liveBotCfg.fleeEnabled || needRadVision || needPortalVision || needBoxVision) &&
-                        !previewBitmap.isRecycled && previewBitmap.width >= 40 && previewBitmap.height >= 40
-                    ) {
-                        try {
-                            previewW = previewBitmap.width
-                            previewH = previewBitmap.height
-                            previewPixelsCache = IntArray(previewW * previewH).also { buf ->
-                                previewBitmap.getPixels(buf, 0, previewW, 0, 0, previewW, previewH)
-                            }
-                        } catch (_: Exception) {
-                            previewPixelsCache = null
-                        }
-                    }
-
                     val frameNowMs = System.currentTimeMillis()
-                    val visualEnemy = if (liveBotCfg.useVisualEnemyFallback) {
-                        val pxBuf = previewPixelsCache
-                        if (pxBuf != null) {
-                            RedBarEnemyDetector.detect(
-                                pixels = pxBuf,
-                                width = previewW,
-                                height = previewH,
-                                botConfig = liveBotCfg,
-                                nowMs = frameNowMs,
-                            )
-                        } else {
-                            RedBarEnemyDetector.detect(
-                                pixels = pixelFrame.pixels,
-                                width = pixelFrame.width,
-                                height = pixelFrame.height,
-                                botConfig = liveBotCfg,
-                                nowMs = frameNowMs,
-                            )
-                        }
-                    } else {
-                        null
-                    }
-                    BotStateBus.updateVisualEnemyHit(visualEnemy)
-
-                    val playerHpPct = if (liveBotCfg.fleeEnabled) {
-                        val pxBuf = previewPixelsCache
-                        if (pxBuf != null) {
-                            PlayerHpBarReader.readPercent(pxBuf, previewW, previewH, liveBotCfg)
-                        } else {
-                            PlayerHpBarReader.readPercent(pixelFrame.pixels, pixelFrame.width, pixelFrame.height, liveBotCfg)
-                        }
-                    } else {
-                        null
-                    }
-                    BotStateBus.updatePlayerHpPercent(playerHpPct)
-
-                    val detectedPortalsNow = if (needPortalVision) {
-                        val pxBuf = previewPixelsCache
-                        val visualPortals = if (pxBuf != null) {
-                            PortalDetector.detectPlayfieldPortals(pxBuf, previewW, previewH, liveBotCfg, frameNowMs)
-                        } else {
-                            PortalDetector.detectPlayfieldPortals(pixelFrame.pixels, pixelFrame.width, pixelFrame.height, liveBotCfg, frameNowMs)
-                        }
-                        val minimapPortals = if (pxBuf != null) {
-                            PortalDetector.detectMinimapPortals(pxBuf, previewW, previewH, liveBotCfg, frameNowMs)
-                        } else {
-                            PortalDetector.detectMinimapPortals(pixelFrame.pixels, pixelFrame.width, pixelFrame.height, liveBotCfg, frameNowMs)
-                        }
-                        val ocrSnapNow = CaptureStateBus.npcOcrSnapshot.value
-                        val freshCues = if (frameNowMs - ocrSnapNow.timestampMs <= 1600L) ocrSnapNow.portalCues else emptyList()
-                        val fusedPortals = PortalDetector.fuse(visualPortals, minimapPortals, freshCues, frameNowMs)
-                        BotStateBus.updatePortalTelemetry(
-                            currentMapName = ocrSnapNow.currentMapName,
-                            portals = fusedPortals,
+                    val rawHits = if (boxCfg.collectBoxesEnabled && !previewBitmap.isRecycled &&
+                        previewBitmap.width >= 48 && previewBitmap.height >= 48
+                    ) {
+                        val pw = previewBitmap.width
+                        val ph = previewBitmap.height
+                        val pixels = IntArray(pw * ph)
+                        previewBitmap.getPixels(pixels, 0, pw, 0, 0, pw, ph)
+                        StrictBoxDetector.detectCandidates(
+                            pixels = pixels,
+                            width = pw,
+                            height = ph,
+                            config = boxCfg,
+                            nowMs = frameNowMs,
                         )
-                        fusedPortals
                     } else {
-                        BotStateBus.updatePortalTelemetry(currentMapName = null, portals = emptyList())
                         emptyList()
                     }
 
-                    val bonusBoxHit = if (needBoxVision) {
-                        val pxBuf = previewPixelsCache
-                        if (pxBuf != null) {
-                            BonusBoxDetector.detect(
-                                pixels = pxBuf,
-                                width = previewW,
-                                height = previewH,
-                                botConfig = liveBotCfg,
-                                knownPortals = detectedPortalsNow,
-                                nowMs = frameNowMs,
-                            )
-                        } else {
-                            BonusBoxDetector.detect(
-                                pixels = pixelFrame.pixels,
-                                width = pixelFrame.width,
-                                height = pixelFrame.height,
-                                botConfig = liveBotCfg,
-                                knownPortals = detectedPortalsNow,
-                                nowMs = frameNowMs,
-                            )
-                        }
-                    } else {
-                        null
-                    }
-                    BotStateBus.updateBonusBoxHit(bonusBoxHit)
+                    val verified = stabilityTracker.update(rawHits)
+                    latestVerifiedCrates = verified
+                    latestVerifiedAtMs = frameNowMs
 
-                    if (needRadVision) {
-                        val pxBuf = previewPixelsCache
-                        val rad = if (pxBuf != null) {
-                            RadiationGlowDetector.analyze(pxBuf, previewW, previewH, liveBotCfg, frameNowMs)
-                        } else {
-                            RadiationGlowDetector.analyze(pixelFrame.pixels, pixelFrame.width, pixelFrame.height, liveBotCfg, frameNowMs)
-                        }
-                        AiStateBus.updateRadiation(rad)
-                    }
-
+                    val processingMs = (System.nanoTime() - startNs) / 1_000_000f
+                    val snapshot = FrameAnalysisSnapshot(
+                        timestampMs = frameNowMs,
+                        aspectRatio = pixelFrame.aspectRatio,
+                        processingMs = processingMs,
+                        isFromPhoto = false,
+                        engineType = VisionEngineType.KOTLIN_FALLBACK,
+                    )
                     CaptureStateBus.publishFrame(
                         bitmap = previewBitmap,
                         snapshot = snapshot,
                         sourceWidth = pixelFrame.sourceWidth,
                         sourceHeight = pixelFrame.sourceHeight,
-                        analysisWidth = pixelFrame.width,
-                        analysisHeight = pixelFrame.height,
-                        classCounts = classCounts,
-                        maskBitmap = maskBitmap,
+                        analysisWidth = previewBitmap.width,
+                        analysisHeight = previewBitmap.height,
+                        classCounts = emptyMap(),
+                        maskBitmap = null,
                     )
                 } finally {
                     isProcessingFrame.set(false)
@@ -593,186 +361,120 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /**
-     * Continuous DarkBot / Vertex Tool-style state-machine tick loop running inside the
-     * foreground service so patrol, OCR/visual NPC locking, auto-fire, and box collection
-     * stay active even while Space Aces is fullscreen on Xiaomi HyperOS.
-     */
-    private fun startBotTickLoop() {
-        botLoopJob?.cancel()
-        botLoopJob = serviceScope.launch {
+    private fun startCollectorLoop() {
+        collectorLoopJob?.cancel()
+        collectorLoopJob = serviceScope.launch {
             while (isActive) {
-                delay(160L)
+                delay(120L)
+                val resetSig = BoxCollectorBus.resetSignal.value
+                if (resetSig != lastSeenResetSignal) {
+                    lastSeenResetSignal = resetSig
+                    strictStateMachine.resetCounters()
+                }
                 if (isPaused.get() || CaptureStateBus.status.value != CaptureStatus.CAPTURING) {
                     BotStateBus.updateState(BotState.PAUSED, "Yakalama duraklatıldı")
                     continue
                 }
 
                 val nowMs = System.currentTimeMillis()
-                val botCfg = BotStateBus.config.value
-                val ocrCfg = CaptureStateBus.npcOcrConfig.value
-                val mergedCfg = botCfg.copy(
-                    yOffsetPx = ocrCfg.yOffsetPx,
-                    tapDurationMs = ocrCfg.tapDurationMs,
-                )
+                val boxCfg = BoxCollectorBus.enforceBoxOnly(BotStateBus.config.value)
                 val iTel = InteractionStateBus.telemetry.value
-                val ocrSnap = CaptureStateBus.npcOcrSnapshot.value
-                val frameSnap = CaptureStateBus.snapshot.value
-                val visualEnemy = BotStateBus.telemetry.value.visualEnemyHit?.takeIf {
-                    nowMs - it.detectedAtMs <= 1100L
-                }
-                val freshOcr = ocrSnap.primaryTarget?.takeIf {
-                    nowMs - it.detectedAtMs <= 1400L
-                }
-                val freshRespawn = ocrSnap.respawnPrompt?.takeIf {
-                    nowMs - it.detectedAtMs <= 1800L
-                }
-                // OpenCV WHITE_SPHERE/GRAY_SPHERE contours frequently match background stars/nebulae in Space Aces;
-                // rely strictly on BonusBoxDetector (built-in + user-taught crate profiles) so no random clicks happen.
-                val freshCollectible: TargetLock? = null
 
-                val refW = frameSnap.sourceWidthFallback(ocrSnap.sourceWidth, CaptureStateBus.stats.value.sourceWidth)
-                val refH = frameSnap.sourceHeightFallback(ocrSnap.sourceHeight, CaptureStateBus.stats.value.sourceHeight)
+                val refW = CaptureStateBus.stats.value.sourceWidth
+                val refH = CaptureStateBus.stats.value.sourceHeight
                 val (rawW, rawH) = GameInteractionService.resolveScreenSizePx(this@ScreenCaptureService)
                 val (screenW, screenH) = GameInteractionService.alignScreenSizeToFrame(rawW, rawH, refW, refH)
 
-                val botTelSnap = BotStateBus.telemetry.value
-                val freshBonusBox = botTelSnap.bonusBoxHit?.takeIf {
-                    nowMs - it.detectedAtMs <= 950L
-                }
-                val aiCfg = AiStateBus.config.value
-                val aiHardware = AiStateBus.hardwareProfile.value
-                val freshRad = if (aiCfg.aiEnabled && aiCfg.radiationVisionEnabled) {
-                    AiStateBus.radiation.value.takeIf { it.detectedAtMs > 0L && nowMs - it.detectedAtMs <= 1600L }
+                val freshVerified = if (nowMs - latestVerifiedAtMs <= 800L) {
+                    latestVerifiedCrates
                 } else {
-                    null
+                    emptyList()
                 }
-                val aiTel = tacticalAiEngine.update(
+
+                val decision = strictStateMachine.tick(
                     nowMs = nowMs,
-                    botConfig = mergedCfg,
-                    aiConfig = aiCfg,
-                    hardware = aiHardware,
-                    playerHpPercent = botTelSnap.playerHpPercent,
-                    killRewardTimestampMs = ocrSnap.killRewardTimestampMs,
-                    activeNpcName = botTelSnap.activeNpcName ?: freshOcr?.matchedTargetName,
-                    activeAmmoSlot = botTelSnap.activeAmmoSlot,
-                    radiation = freshRad,
-                )
-                AiStateBus.publishTelemetry(aiTel)
-
-                val freshPortals = botTelSnap.detectedPortals.filter { nowMs - it.detectedAtMs <= 1600L }
-                val freshJumpPrompt = ocrSnap.jumpPrompt?.takeIf { nowMs - it.detectedAtMs <= 1600L }
-
-                // Refresh live earnings rates & evaluate Quest / Quota map-switch rules
-                BotStateBus.refreshEarningsRates(nowMs)
-                val questEval = BotStateBus.evaluateQuestQuota(nowMs, mergedCfg)
-                if (questEval.triggeredNextMap != null) {
-                    val dest = questEval.triggeredNextMap
-                    val updatedCfg = botCfg.copy(
-                        portalDetectionEnabled = true,
-                        autoJumpToTargetMap = true,
-                        targetMapLabel = dest,
-                        questQuotaEnabled = false,
-                    )
-                    BotStateBus.updateConfig(updatedCfg)
-                    BotStateBus.appendLog("GÖREV KOTA", "Kota tamamlandı → $dest haritasına geçiliyor", nowMs)
-                    serviceScope.launch(Dispatchers.IO) {
-                        (application as SpaceAcesApp).settingsRepository.saveBotConfig(updatedCfg)
-                    }
-                }
-                BotStateBus.updateQuestAndCycleTelemetry(
-                    questLabel = questEval.label,
-                    questRatio = questEval.ratio,
-                    cycleLabel = botStateMachine.cycleStatusSummary(nowMs, mergedCfg),
-                    savedReturnMap = botStateMachine.savedReturnMapSnapshot(),
-                )
-
-                val effectiveCfg = BotStateBus.config.value.copy(
-                    yOffsetPx = ocrCfg.yOffsetPx,
-                    tapDurationMs = ocrCfg.tapDurationMs,
-                )
-                val decision = botStateMachine.decide(
-                    nowMs = nowMs,
-                    config = effectiveCfg,
+                    verifiedCrates = freshVerified,
+                    config = boxCfg,
                     serviceConnected = iTel.serviceConnected,
                     isArmed = iTel.status == InteractionStatus.ARMED,
                     isGestureInFlight = iTel.isGestureInFlight,
-                    lastDispatchMs = InteractionStateBus.getLastDispatchMs(),
-                    ocrDetection = freshOcr,
-                    visualEnemy = visualEnemy,
-                    collectibleTarget = freshCollectible,
                     screenWidthPx = screenW,
                     screenHeightPx = screenH,
-                    playerHpPercent = botTelSnap.playerHpPercent,
-                    npcRules = CaptureStateBus.npcTargets.value,
-                    respawnPrompt = freshRespawn,
-                    killRewardTimestampMs = ocrSnap.killRewardTimestampMs,
-                    aiSuggestedFleeHpPercent = if (aiCfg.aiEnabled && aiCfg.predictiveFleeEnabled) aiTel.predictedFleeHpPercent else null,
-                    aiRadiationDanger = aiCfg.aiEnabled && aiCfg.radiationVisionEnabled && aiTel.radiationDangerActive,
-                    aiRadiationEscapeX = aiTel.escapeVectorX,
-                    aiRadiationEscapeY = aiTel.escapeVectorY,
-                    aiPreferredWaypointIndex = if (aiCfg.aiEnabled && aiCfg.smartSectorEnabled) aiTel.preferredWaypointIndex else null,
-                    aiOrbitScale = if (aiCfg.aiEnabled) aiTel.recommendedOrbitScale else null,
-                    detectedPortals = freshPortals,
-                    currentMapName = botTelSnap.currentMapName ?: ocrSnap.currentMapName,
-                    jumpPrompt = freshJumpPrompt,
-                    bonusBoxHit = freshBonusBox,
-                    boxRewardTimestampMs = ocrSnap.boxRewardTimestampMs,
-                    nothingToCollectTimestampMs = ocrSnap.nothingToCollectTimestampMs,
                 )
 
+                val locked = when (decision) {
+                    is CollectorDecision.Hold -> decision.lockedTarget
+                    is CollectorDecision.SteerJoystick -> decision.lockedTarget
+                    is CollectorDecision.TapCollectButton -> decision.lockedTarget
+                }
+                val phase = when (decision) {
+                    is CollectorDecision.Hold -> decision.phase
+                    is CollectorDecision.SteerJoystick -> decision.phase
+                    is CollectorDecision.TapCollectButton -> decision.phase
+                }
+
+                // Rule 4: Live preview shows ONLY the single locked target frame (never other crates!)
+                BoxCollectorBus.setLockState(phase, locked)
+                BoxCollectorBus.updateDetectedBoxes(listOfNotNull(locked))
+                BoxCollectorBus.setCollectedCounts(
+                    bonus = strictStateMachine.collectedBonusCount,
+                    gift = strictStateMachine.collectedGiftCount,
+                )
+                BotStateBus.updateBonusBoxHit(locked)
+
+                val uiBotState = when (phase) {
+                    CollectorPhase.IDLE_SEARCHING -> BotState.PATROL
+                    CollectorPhase.LOCKED_MOVING -> BotState.LOCKING
+                    CollectorPhase.COLLECTING_VERIFYING -> BotState.COLLECTING
+                }
+
                 when (decision) {
-                    is BotTickDecision.Hold -> {
-                        BotStateBus.updateState(decision.state, decision.reason)
+                    is CollectorDecision.Hold -> {
+                        BotStateBus.updateState(uiBotState, decision.reason)
                     }
-                    is BotTickDecision.Act -> {
+                    is CollectorDecision.SteerJoystick -> {
                         val dispatched = InteractionStateBus.dispatchSwipeIfAllowed(decision.command)
                         if (dispatched) {
-                            when (decision.kind) {
-                                BotActionKind.OCR_LOCK -> tacticalAiEngine.recordEngagementStart(
-                                    npcName = decision.activeNpcName ?: "NPC",
-                                    ammoSlot = decision.activeAmmoSlot ?: botTelSnap.activeAmmoSlot,
-                                    nowMs = nowMs,
-                                )
-                                BotActionKind.VISUAL_LOCK -> tacticalAiEngine.recordEngagementStart(
-                                    npcName = "Düşman",
-                                    ammoSlot = botTelSnap.activeAmmoSlot,
-                                    nowMs = nowMs,
-                                )
-                                BotActionKind.COLLECT, BotActionKind.COLLECT_TAP -> tacticalAiEngine.recordBoxFound()
-                                BotActionKind.PATROL_MINIMAP -> {
-                                    decision.waypointIndex?.let { tacticalAiEngine.recordPatrolSector(it) }
-                                    tacticalAiEngine.recordEmptyPatrolPenalty()
-                                }
-                                else -> Unit
+                            val actionKind = if (decision.isBlindPatrol) {
+                                BotActionKind.PATROL_JOYSTICK
+                            } else {
+                                BotActionKind.COLLECT
                             }
                             BotStateBus.recordAction(
-                                state = decision.nextState,
-                                kind = decision.kind,
+                                state = uiBotState,
+                                kind = actionKind,
+                                reason = decision.reason,
+                                xNorm = decision.startXNorm,
+                                yNorm = decision.startYNorm,
+                                nowMs = nowMs,
+                                endXNorm = decision.endXNorm,
+                                endYNorm = decision.endYNorm,
+                            )
+                            updateNotification(paused = false, force = false)
+                        } else {
+                            BotStateBus.updateState(uiBotState, "Dokunma kuyruğu dolu")
+                        }
+                    }
+                    is CollectorDecision.TapCollectButton -> {
+                        val dispatched = InteractionStateBus.dispatchSwipeIfAllowed(decision.command)
+                        if (dispatched) {
+                            BotStateBus.recordAction(
+                                state = uiBotState,
+                                kind = BotActionKind.COLLECT_TAP,
                                 reason = decision.reason,
                                 xNorm = decision.xNorm,
                                 yNorm = decision.yNorm,
                                 nowMs = nowMs,
-                                endXNorm = decision.endXNorm,
-                                endYNorm = decision.endYNorm,
-                                activeNpcName = decision.activeNpcName,
-                                activeAmmoSlot = decision.activeAmmoSlot,
                             )
                             updateNotification(paused = false, force = false)
                         } else {
-                            BotStateBus.updateState(decision.nextState, "Dokunma kuyruğu dolu")
+                            BotStateBus.updateState(uiBotState, "Dokunma kuyruğu dolu")
                         }
                     }
                 }
             }
         }
     }
-
-    private fun FrameAnalysisSnapshot.sourceWidthFallback(ocrW: Int, statsW: Int): Int =
-        if (statsW > 0) statsW else ocrW
-
-    private fun FrameAnalysisSnapshot.sourceHeightFallback(ocrH: Int, statsH: Int): Int =
-        if (statsH > 0) statsH else ocrH
 
     private data class CaptureMetrics(
         val width: Int,
@@ -785,11 +487,9 @@ class ScreenCaptureService : Service() {
         val dm = getSystemService(DisplayManager::class.java)
         val defaultDisplay = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val rotation = defaultDisplay?.rotation ?: Surface.ROTATION_0
-        val isRotatedLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+        val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
 
-        val windowManager = getSystemService(WindowManager::class.java)
         val mode = defaultDisplay?.mode
-
         val rawWidth: Int
         val rawHeight: Int
         val densityDpi: Int
@@ -797,11 +497,11 @@ class ScreenCaptureService : Service() {
         if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
             val shortSide = minOf(mode.physicalWidth, mode.physicalHeight)
             val longSide = maxOf(mode.physicalWidth, mode.physicalHeight)
-            rawWidth = if (isRotatedLandscape) longSide else shortSide
-            rawHeight = if (isRotatedLandscape) shortSide else longSide
+            rawWidth = if (isLandscape) longSide else shortSide
+            rawHeight = if (isLandscape) shortSide else longSide
             densityDpi = resources.configuration.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_MEDIUM)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
+            val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
             rawWidth = bounds.width().coerceAtLeast(360)
             rawHeight = bounds.height().coerceAtLeast(640)
             densityDpi = resources.configuration.densityDpi
@@ -814,14 +514,7 @@ class ScreenCaptureService : Service() {
             densityDpi = metrics.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_MEDIUM)
         }
 
-        // Keep virtual display sharp enough (up to 1600px on Dimensity 9500 Turbo, scaled down on balanced/eco)
-        // so small in-game NPC names remain clearly legible for Google ML Kit OCR.
-        val aiCfg = AiStateBus.config.value
-        val maxEdge = if (aiCfg.aiEnabled && aiCfg.adaptiveTurboEnabled) {
-            AiStateBus.hardwareProfile.value.tier.recommendedCaptureMaxEdge.toFloat()
-        } else {
-            1600f
-        }
+        val maxEdge = 1280f
         val largest = maxOf(rawWidth, rawHeight).toFloat()
         val scale = if (largest > maxEdge) maxEdge / largest else 1f
         val outW = ((rawWidth * scale).toInt() and 0xFFFE).coerceAtLeast(240)
@@ -839,7 +532,6 @@ class ScreenCaptureService : Service() {
         ) {
             return
         }
-
         currentCaptureWidth = next.width
         currentCaptureHeight = next.height
         currentDensityDpi = next.densityDpi
@@ -853,17 +545,13 @@ class ScreenCaptureService : Service() {
                 PixelFormat.RGBA_8888,
                 2,
             )
-            newReader.setOnImageAvailableListener({ imgReader ->
-                handleImageAvailable(imgReader)
-            }, handler)
+            newReader.setOnImageAvailableListener(::handleImageAvailable, handler)
             imageReader = newReader
             vd.setSurface(newReader.surface)
             vd.resize(next.width, next.height, next.densityDpi)
             oldReader?.setOnImageAvailableListener(null, null)
             oldReader?.close()
-            tracker.reset()
         } catch (_: Exception) {
-            // Keep existing surface if device temporarily rejects resize mid-transition
         }
     }
 
@@ -878,9 +566,7 @@ class ScreenCaptureService : Service() {
 
     private fun updateNotification(paused: Boolean, force: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastNotificationUpdateMs < 900L) {
-            return
-        }
+        if (!force && now - lastNotificationUpdateMs < 900L) return
         lastNotificationUpdateMs = now
         val nm = getSystemService(NotificationManager::class.java)
         nm?.notify(NOTIFICATION_ID, buildNotification(paused))
@@ -897,23 +583,13 @@ class ScreenCaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val toggleActionIntent = Intent(this, ScreenCaptureService::class.java).apply {
+        val toggleIntent = Intent(this, ScreenCaptureService::class.java).apply {
             action = if (paused) ACTION_RESUME else ACTION_PAUSE
         }
         val togglePendingIntent = PendingIntent.getService(
             this,
             1,
-            toggleActionIntent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-
-        val armActionIntent = Intent(this, ScreenCaptureService::class.java).apply {
-            action = ACTION_TOGGLE_ARM
-        }
-        val armPendingIntent = PendingIntent.getService(
-            this,
-            3,
-            armActionIntent,
+            toggleIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
@@ -927,21 +603,18 @@ class ScreenCaptureService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
+        val bonusCount = BoxCollectorBus.bonusCollectedCount.value
+        val giftCount = BoxCollectorBus.giftCollectedCount.value
         val iTelemetry = InteractionStateBus.telemetry.value
-        val botTel = BotStateBus.telemetry.value
 
-        val title = getString(
-            if (paused) R.string.notification_title_paused else R.string.notification_title_active
-        )
+        val title = if (paused) "Kutu Toplayıcı Duraklatıldı" else "Kutu Toplayıcı Aktif"
         val text = when {
-            paused -> "Duraklatıldı — devam etmek için Sürdür'e dokunun."
-            !iTelemetry.serviceConnected -> "Erişilebilirlik KAPALI — ayarlardan etkinleştirin."
-            else -> "${botTel.state.label} • ${botTel.statusReason} • Tap: ${botTel.totalTaps} [${iTelemetry.status.label}]"
+            paused -> "Bonus: $bonusCount • Hediye: $giftCount"
+            !iTelemetry.serviceConnected -> "Erişilebilirlik kapalı — ayarlardan açın."
+            else -> "Bonus: $bonusCount • Hediye: $giftCount • ${BotStateBus.telemetry.value.statusReason}"
         }
 
-        val armActionLabel = if (iTelemetry.status == InteractionStatus.ARMED) "Tap Duraklat" else "Tap Başlat"
-
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_reticle)
             .setContentTitle(title)
             .setContentText(text)
@@ -949,65 +622,40 @@ class ScreenCaptureService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(
-                0,
-                getString(if (paused) R.string.notification_action_resume else R.string.notification_action_pause),
-                togglePendingIntent,
-            )
-
-        if (iTelemetry.serviceConnected && iTelemetry.status != InteractionStatus.EMERGENCY_STOPPED) {
-            builder.addAction(0, armActionLabel, armPendingIntent)
-        }
-
-        return builder
-            .addAction(
-                0,
-                getString(R.string.notification_action_stop),
-                stopPendingIntent,
-            )
+            .addAction(0, if (paused) "Devam" else "Duraklat", togglePendingIntent)
+            .addAction(0, "Durdur", stopPendingIntent)
             .build()
     }
 
     private fun releaseProjectionResources() {
-        try {
-            displayManager?.unregisterDisplayListener(displayListener)
-        } catch (_: Exception) {
-        }
+        runCatching { displayManager?.unregisterDisplayListener(displayListener) }
         displayManager = null
-
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
-        }
+        runCatching { virtualDisplay?.release() }
         virtualDisplay = null
-
-        try {
+        runCatching {
             imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
-        } catch (_: Exception) {
         }
         imageReader = null
-
-        try {
+        runCatching {
             mediaProjection?.unregisterCallback(projectionCallback)
             mediaProjection?.stop()
-        } catch (_: Exception) {
         }
         mediaProjection = null
-
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
     }
 
     private fun stopCaptureAndSelf() {
-        botLoopJob?.cancel()
-        botLoopJob = null
+        collectorLoopJob?.cancel()
+        collectorLoopJob = null
+        BoxCollectorBus.clearDetections()
         releaseProjectionResources()
         if (InteractionStateBus.telemetry.value.status == InteractionStatus.ARMED) {
             InteractionStateBus.pause()
         }
-        BotStateBus.updateState(BotState.STOPPED, "Bot durduruldu")
+        BotStateBus.updateState(BotState.STOPPED, "Durduruldu")
         if (CaptureStateBus.status.value != CaptureStatus.ERROR) {
             CaptureStateBus.updateStatus(CaptureStatus.IDLE)
         }
@@ -1016,10 +664,9 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
-        botLoopJob?.cancel()
-        botLoopJob = null
+        collectorLoopJob?.cancel()
+        collectorLoopJob = null
         releaseProjectionResources()
-        npcOcrProcessor.close()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -1027,7 +674,7 @@ class ScreenCaptureService : Service() {
     companion object {
         const val CHANNEL_ID = "space_aces_capture_channel"
         const val NOTIFICATION_ID = 4107
-        private const val VIRTUAL_DISPLAY_NAME = "SpaceAcesAnalysisDisplay"
+        private const val VIRTUAL_DISPLAY_NAME = "SpaceAcesBoxDisplay"
 
         const val ACTION_START = "com.example.capture.ACTION_START"
         const val ACTION_PAUSE = "com.example.capture.ACTION_PAUSE"
@@ -1044,10 +691,10 @@ class ScreenCaptureService : Service() {
                 if (manager.getNotificationChannel(CHANNEL_ID) == null) {
                     val channel = NotificationChannel(
                         CHANNEL_ID,
-                        context.getString(R.string.notification_channel_name),
+                        "Kutu Toplayıcı Bildirimi",
                         NotificationManager.IMPORTANCE_LOW,
                     ).apply {
-                        description = context.getString(R.string.notification_channel_desc)
+                        description = "Bonus ve Hediye kutusu toplama durumunu gösterir."
                         setShowBadge(false)
                     }
                     manager.createNotificationChannel(channel)

@@ -1,6 +1,6 @@
 {
-  "name": "Remix Space Aces Assistant",
-  "description": "Personal sci-fi gaming telemetry assistant with live MediaProjection screen capture, gray/white sphere detection, multi-frame tracking, and compliant target-lock guidance.",
+  "name": "Space Aces Kutu",
+  "description": "Space Aces için sade ve çevrimdışı Bonus ve Hediye kutusu toplayıcı.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

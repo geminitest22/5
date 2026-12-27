@@ -7,7 +7,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,10 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.CardGiftcard
-import androidx.compose.material.icons.rounded.Diamond
 import androidx.compose.material.icons.rounded.Inventory2
-import androidx.compose.material.icons.rounded.School
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -46,38 +43,39 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.bot.BonusBoxKind
 import com.example.bot.BoxTeachDraft
-import com.example.core.TrackedObject
-import com.example.ui.theme.GlassModalBackdrop
-import com.example.ui.theme.LocalTacticalColors
+import com.example.ui.theme.LocalCollectorColors
 import kotlin.math.roundToInt
 
 /**
- * Interactive Liquid Glass bottom sheet shown whenever the user taps on a Space Aces screenshot
- * or captured frame to teach Bonus Kutusu, Hediye Paketi, or Palladium crates—or to suppress
- * a false-positive background glow/star.
+ * Clean Carbon Matte bottom sheet focused strictly on teaching Bonus Kutusu,
+ * Hediye Kutusu, or suppressing a false-positive spot.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BoxTeachSheet(
     draft: BoxTeachDraft,
-    onTeachKind: (BonusBoxKind) -> Unit,
+    onTeachBonus: () -> Unit,
+    onTeachGift: () -> Unit,
     onSuppressNoise: () -> Unit,
-    onOpenObjectCorrection: ((TrackedObject) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
-    val tactical = LocalTacticalColors.current
+    val palette = LocalCollectorColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val proto = draft.candidate
     val sampledColor = remember(proto.meanR, proto.meanG, proto.meanB) {
         Color(proto.meanR, proto.meanG, proto.meanB)
     }
+    val suggestedLabel = when (draft.suggestedKind) {
+        BonusBoxKind.GIFT_BOX -> "Hediye Kutusu"
+        else -> "Bonus Kutusu"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = GlassModalBackdrop,
+        containerColor = palette.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
     ) {
         Column(
             modifier = Modifier
@@ -94,9 +92,9 @@ fun BoxTeachSheet(
                 Box(
                     modifier = Modifier
                         .size(72.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF070D19))
-                        .border(1.5.dp, tactical.auroraCyan.copy(alpha = 0.7f), RoundedCornerShape(14.dp)),
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.canvas)
+                        .border(1.dp, palette.borderStrong, RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     val bmp = draft.cropBitmap
@@ -104,9 +102,9 @@ fun BoxTeachSheet(
                         val img = remember(bmp) { bmp.asImageBitmap() }
                         Image(
                             bitmap = img,
-                            contentDescription = "Seçilen kutu önizlemesi",
+                            contentDescription = "Seçilen nokta önizlemesi",
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(68.dp),
+                            modifier = Modifier.size(70.dp),
                         )
                     } else {
                         Box(
@@ -120,70 +118,59 @@ fun BoxTeachSheet(
 
                 Spacer(modifier = Modifier.width(14.dp))
 
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.School,
-                            contentDescription = null,
-                            tint = tactical.auroraCyan,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "KUTU TANIT & ÖĞRET",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = tactical.auroraCyan,
-                        )
-                    }
-
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        text = "Önerilen: ${draft.suggestedKind.displayLabel}",
+                        text = "KUTU ÖĞRET",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = palette.inkMuted,
+                    )
+                    Text(
+                        text = "Öneri: $suggestedLabel",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(12.dp)
+                                .size(11.dp)
                                 .clip(CircleShape)
                                 .background(sampledColor)
-                                .border(1.dp, Color.White.copy(alpha = 0.55f), CircleShape),
+                                .border(1.dp, palette.borderStrong, CircleShape),
                         )
                         Text(
-                            text = "RGB(${proto.meanR},${proto.meanG},${proto.meanB}) • Konum (%${(draft.normX * 100f).roundToInt()}, %${(draft.normY * 100f).roundToInt()})",
+                            text = "RGB(${proto.meanR}, ${proto.meanG}, ${proto.meanB}) • %${(draft.normX * 100f).roundToInt()}, %${(draft.normY * 100f).roundToInt()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
             }
 
             Text(
-                text = "Dokunduğunuz noktanın renk ve kontrast imzası kaydedilir. Sadece öğrettiğiniz veya tanıdığınız kutulara uçulup TOPLA tuşuna basılır.",
+                text = "Seçtiğin noktanın renk ve kontrast imzası cihaza kaydedilir. Kutu değilse yoksayarak hatalı tıklamaları engelleyebilirsin.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
-            // 1. Bonus Kutusu
-            LiquidGlassButton(
-                onClick = { onTeachKind(BonusBoxKind.BLUE_BONUS) },
-                accentColor = tactical.auroraCyan,
-                contentColor = Color(0xFF03141E),
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp),
+            Button(
+                onClick = onTeachBonus,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.bonus,
+                    contentColor = Color.White,
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(50.dp)
                     .testTag("teach_box_bonus"),
             ) {
                 Icon(
@@ -191,22 +178,23 @@ fun BoxTeachSheet(
                     contentDescription = null,
                     modifier = Modifier.size(19.dp),
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "Bonus Kutusu Olarak Öğret",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 )
             }
 
-            // 2. Hediye Paketi
-            LiquidGlassButton(
-                onClick = { onTeachKind(BonusBoxKind.GIFT_BOX) },
-                accentColor = Color(0xFFF472B6),
-                contentColor = Color(0xFF1F0616),
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp),
+            Button(
+                onClick = onTeachGift,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.gift,
+                    contentColor = Color.White,
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .height(50.dp)
                     .testTag("teach_box_gift"),
             ) {
                 Icon(
@@ -214,90 +202,33 @@ fun BoxTeachSheet(
                     contentDescription = null,
                     modifier = Modifier.size(19.dp),
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Hediye Paketi Olarak Öğret",
+                    text = "Hediye Kutusu Olarak Öğret",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                 )
             }
 
-            // 3. Palladium
-            LiquidGlassButton(
-                onClick = { onTeachKind(BonusBoxKind.PALLADIUM) },
-                accentColor = Color(0xFFF59E0B),
-                contentColor = Color(0xFF1C0E02),
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp),
+            OutlinedButton(
+                onClick = onSuppressNoise,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.6f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = palette.danger),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("teach_box_palladium"),
+                    .height(48.dp)
+                    .testTag("teach_box_suppress"),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Diamond,
+                    imageVector = Icons.Rounded.Block,
                     contentDescription = null,
-                    modifier = Modifier.size(19.dp),
+                    modifier = Modifier.size(18.dp),
                 )
+                Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Palladium Olarak Öğret",
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    text = "Kutu Değil — Yoksay",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
-            }
-
-            // Secondary row: False positive suppression + optional OpenCV object fallback
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedButton(
-                    onClick = onSuppressNoise,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("teach_box_suppress"),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, tactical.alert.copy(alpha = 0.65f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = tactical.alert),
-                    contentPadding = PaddingValues(horizontal = 10.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Block,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Kutu Değil — Yoksay",
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                val track = draft.nearbyTrack
-                if (track != null && onOpenObjectCorrection != null) {
-                    OutlinedButton(
-                        onClick = { onOpenObjectCorrection(track) },
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("teach_box_fallback_object"),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                        contentPadding = PaddingValues(horizontal = 10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Nesne",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                        )
-                    }
-                }
             }
         }
     }
